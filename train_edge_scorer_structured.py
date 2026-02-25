@@ -131,14 +131,14 @@ def main():
     ap.add_argument("--pcsf_cost_toolsim", type=float, default=1.15)
     ap.add_argument("--pcsf_cost_featsim", type=float, default=1.10)
 
-    # Structured margin weights
-    ap.add_argument("--alpha_fp", type=float, default=0.05)  # penalty for extra edges
-    ap.add_argument("--beta_fn", type=float, default=0.10)   # penalty for missing ref edges
-    ap.add_argument("--gamma_cc", type=float, default=0.05)  # penalty for cc mismatch
+    # Structured margin weights (paper-style Delta normalization)
+    ap.add_argument("--omega_fp", type=float, default=0.05)  # penalty for extra edges
+    ap.add_argument("--omega_fn", type=float, default=0.10)  # penalty for missing ref edges
+    ap.add_argument("--omega_cc", type=float, default=0.05)  # penalty for cc mismatch
 
     # Loss balancing
     ap.add_argument("--bce_weight", type=float, default=0.5)
-    ap.add_argument("--pos_weight", type=float, default=5.0)
+    ap.add_argument("--bce_eps", type=float, default=1e-8)
 
     # Optimization
     ap.add_argument("--epochs", type=int, default=3)
@@ -257,21 +257,39 @@ def main():
                 mu=float(args.pcsf_split_penalty),
             )
 
-            # margin = alpha*FP + beta*FN + gamma*|cc_star-cc_ref|
+            # paper-style normalized structural discrepancy:
+            # Delta = omega_fp * |F\F_ref|/B + omega_fn * |F_ref\F|/|F_ref| + omega_cc * |cc(F)-cc(F_ref)|/|U(q)|
             fp = len(sel_set - ref_set)
             fn = len(ref_set - sel_set)
-            margin = float(args.alpha_fp) * float(fp) + float(args.beta_fn) * float(fn) + float(args.gamma_cc) * float(abs(cc_star - cc_ref))
+            B = max(1, int(args.pcsf_max_edges))
+            ref_size = max(1, len(ref_set))
+
+            # U(q): terminals used by the solver + positive tools touched by reference edges.
+            ref_tools = {
+                str(triples[i].get("dst"))
+                for i in ref_set
+                if str(triples[i].get("rel")) == "ASSOC"
+            }
+            terminals_u = set(seeds.keys()) | ref_tools
+            u_size = max(1, len(terminals_u))
+
+            margin = (
+                float(args.omega_fp) * (float(fp) / float(B))
+                + float(args.omega_fn) * (float(fn) / float(ref_size))
+                + float(args.omega_cc) * (float(abs(cc_star - cc_ref)) / float(u_size))
+            )
             loss_struct = F.relu(prizes.new_tensor(margin) + S_star - S_ref)
 
-            # auxiliary BCE
+            # auxiliary BCE on s_final in [0,1] with epsilon stabilization
             y = torch.zeros_like(logits)
             if ref_set:
                 idx = torch.tensor(sorted(ref_set), dtype=torch.long, device=args.device)
                 y.index_fill_(0, idx, 1.0)
-            bce = F.binary_cross_entropy_with_logits(
-                logits,
-                y,
-                pos_weight=logits.new_tensor(float(args.pos_weight)),
+            s_final = torch.sigmoid(logits)
+            eps = float(args.bce_eps)
+            bce = -torch.mean(
+                y * torch.log(s_final + eps)
+                + (1.0 - y) * torch.log(1.0 - s_final + eps)
             )
             loss = loss_struct + float(args.bce_weight) * bce
 
